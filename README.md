@@ -4,7 +4,7 @@
 
 ### Run Roblox natively on Linux.
 
-[Releases](https://github.com/gpt4omni/vanta/releases/latest) · [Install](#install) · [Docs](docs/README.md) · [Discord](https://discord.gg/Jt5MW7UBsC)
+[Releases](https://github.com/gpt4omni/vanta/releases/latest) · [Install](#install) · [Docs](docs/README.md)
 
 </div>
 
@@ -83,7 +83,7 @@ See [docs/install.md](docs/install.md) for manual APT/Pacman repo setup, GPG fin
 
 ## Contributing & Community
 
-Found a bug or want to help build Vanta? Read [CONTRIBUTING.md](CONTRIBUTING.md), open an issue on [GitHub Issues](https://github.com/gpt4omni/vanta/issues/new/choose) (attach `vanta --diagnostics`), or join the community on [Discord](https://discord.gg/Jt5MW7UBsC).
+Found a bug or want to help build Vanta? Read [CONTRIBUTING.md](CONTRIBUTING.md) and open an issue on [GitHub Issues](https://github.com/gpt4omni/vanta/issues/new/choose) (attach `vanta --diagnostics`).
 
 ## Notes & License
 

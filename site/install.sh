@@ -648,7 +648,7 @@ main() {
         appimage) install_appimage "$arch" ;;
     esac
 
-    info "Need help or hit an issue? Run 'vanta --doctor' or join https://discord.gg/Jt5MW7UBsC"
+    info "Need help or hit an issue? Run 'vanta --doctor' or open an issue on GitHub"
 }
 
 main "$@"
