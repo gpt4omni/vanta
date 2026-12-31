@@ -35,6 +35,12 @@ ring = "0.17"
 # version and the same minimal feature set `vanta-runtime` and
 # `vanta-shell` already pin.
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# Never named in the source: it is here to pick the inflater `zip` uses. flate2
+# takes zlib-rs over miniz_oxide wherever both are enabled, and cargo unifies
+# that across the workspace, so this one line covers `vanta-runtime` and
+# `vanta-shell` too. Still Rust, no C library and nothing new to link. See
+# `examples/engine-cost.rs` for the measurement.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # `org.freedesktop.NetworkManager`'s `Metered` property, on the system bus.
 # Same mechanism as GameMode and the Secret Service, and the same version
 # `vanta-plugins` and `vanta-runtime` already pin.

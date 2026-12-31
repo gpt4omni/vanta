@@ -73,7 +73,9 @@ const MIN_RUN: usize = 9;
 /// string that only changes when the APK does.
 ///
 /// The scan has no early exit by design -- it must reach EOF to notice a
-/// second differing candidate -- so it cannot be made cheap, only skipped.
+/// second differing candidate. This used to conclude that it could not be made
+/// cheap, only skipped, and that was wrong: see [`scan`], which reads the whole
+/// file and tests a ninth of it. Skipping it is still worth having.
 /// `diagnostics.rs` already declined to show an `Engine` line for this reason,
 /// on the grounds that "a diagnostics command that takes several seconds is
 /// one people stop running"; the cost was understood there and unmeasured
@@ -164,34 +166,37 @@ pub fn version_of(library: &Path) -> Option<String> {
 /// and the README's rule about never committing a Roblox byte — so a test
 /// fixture here is a handful of ASCII this crate wrote itself, and the real
 /// build is measured by the probe instead.
+///
+/// **It looks at one byte in [`MIN_RUN`], not at every byte.** A run shorter
+/// than that is never a version, and a run at least that long cannot fit
+/// between two probes that far apart, so a probe that lands outside the
+/// alphabet rules out everything back to the previous one. Only a probe that
+/// lands inside a run is worth finding the ends of. Every byte used to be
+/// tested in turn, which took longer than inflating the engine did.
 pub fn scan<R: Read>(mut source: R) -> Option<String> {
     let mut found: Option<String> = None;
-    let mut run: Vec<u8> = Vec::with_capacity(MAX_RUN + 1);
-    // A run longer than the cap is not a version, and holding it would let a
-    // file of nothing but digits decide how much memory this uses.
-    let mut overlong = false;
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; MAX_RUN + 1 + 256 * 1024];
+    // How much of the front of `buf` is a run the last block ended inside.
+    let mut carried = 0;
 
     loop {
-        let n = match source.read(&mut buf) {
-            Ok(0) => break,
+        let n = match source.read(&mut buf[carried..]) {
             Ok(n) => n,
             // A read error part way through is not "no version": it is not
             // knowing, which is the same answer and reached honestly.
             Err(_) => return None,
         };
-        for &b in &buf[..n] {
-            if b.is_ascii_digit() || b == b'.' {
-                if run.len() == MAX_RUN {
-                    overlong = true;
-                    run.clear();
-                } else if !overlong {
-                    run.push(b);
-                }
-                continue;
-            }
-            if !overlong {
-                if let Some(candidate) = version_in_run(&run) {
+        let block = &buf[..carried + n];
+        // The end of the file ends a run; the end of a block does not.
+        let open = if n == 0 { block.len() } else { open_run(block) };
+
+        let mut from = 0;
+        while let Some(&probe) = block[..open].get(from + MIN_RUN - 1) {
+            let mut end = from + MIN_RUN;
+            if in_alphabet(probe) {
+                let start = block[from..end].iter().rposition(|&b| !in_alphabet(b)).map_or(from, |i| from + i + 1);
+                end += block[end..open].iter().take_while(|&&b| in_alphabet(b)).count();
+                if let Some(candidate) = version_in_run(&block[start..end]) {
                     match &found {
                         // Two distinct candidates means the shape is not unique
                         // in this build and the assumption behind reading it
@@ -201,20 +206,31 @@ pub fn scan<R: Read>(mut source: R) -> Option<String> {
                     }
                 }
             }
-            run.clear();
-            overlong = false;
+            from = end;
         }
-    }
-    // The last run, if the file ends inside one.
-    if !overlong {
-        if let Some(candidate) = version_in_run(&run) {
-            match &found {
-                Some(previous) if *previous != candidate => return None,
-                _ => found = Some(candidate),
-            }
+        if n == 0 {
+            return found;
         }
+        // A run longer than the cap is not a version, and holding all of it
+        // would let a file of nothing but digits decide how much memory this
+        // uses. One byte over the cap is enough to remember that it was.
+        let keep = (block.len() - open).min(MAX_RUN + 1);
+        let end = block.len();
+        buf.copy_within(end - keep..end, 0);
+        carried = keep;
     }
-    found
+}
+
+/// The bytes a version is made of.
+#[inline]
+fn in_alphabet(b: u8) -> bool {
+    b.is_ascii_digit() || b == b'.'
+}
+
+/// Where the run that reaches the end of `block` starts, or its length if it
+/// does not end inside one.
+fn open_run(block: &[u8]) -> usize {
+    block.iter().rposition(|&b| !in_alphabet(b)).map_or(0, |i| i + 1)
 }
 
 /// Whether a whole run of `[0-9.]` is the engine's version literal.
@@ -374,6 +390,102 @@ mod tests {
         assert_eq!(scan(&b""[..]), None);
         assert_eq!(scan(&haystack("0.734.0.917")[..]), None, "the desktop scheme is not this one");
         assert_eq!(scan(&haystack("2.734.0")[..]), None, "three parts is not the shape");
+    }
+
+    /// The scan as it was when it tested every byte, kept to be disagreed with.
+    fn every_byte<R: Read>(mut source: R) -> Option<String> {
+        let mut found: Option<String> = None;
+        let mut run: Vec<u8> = Vec::with_capacity(MAX_RUN + 1);
+        // A run longer than the cap is not a version, and holding it would let a
+        // file of nothing but digits decide how much memory this uses.
+        let mut overlong = false;
+        let mut buf = vec![0u8; 256 * 1024];
+
+        loop {
+            let n = match source.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                // A read error part way through is not "no version": it is not
+                // knowing, which is the same answer and reached honestly.
+                Err(_) => return None,
+            };
+            for &b in &buf[..n] {
+                if b.is_ascii_digit() || b == b'.' {
+                    if run.len() == MAX_RUN {
+                        overlong = true;
+                        run.clear();
+                    } else if !overlong {
+                        run.push(b);
+                    }
+                    continue;
+                }
+                if !overlong {
+                    if let Some(candidate) = version_in_run(&run) {
+                        match &found {
+                            // Two distinct candidates means the shape is not unique
+                            // in this build and the assumption behind reading it
+                            // has stopped holding. Say nothing rather than pick.
+                            Some(previous) if *previous != candidate => return None,
+                            _ => found = Some(candidate),
+                        }
+                    }
+                }
+                run.clear();
+                overlong = false;
+            }
+        }
+        // The last run, if the file ends inside one.
+        if !overlong {
+            if let Some(candidate) = version_in_run(&run) {
+                match &found {
+                    Some(previous) if *previous != candidate => return None,
+                    _ => found = Some(candidate),
+                }
+            }
+        }
+        found
+    }
+
+    /// Hands out at most `step` bytes a read, so runs meet block boundaries.
+    struct Trickle<'a>(&'a [u8], usize);
+    impl Read for Trickle<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.len().min(self.1).min(out.len());
+            out[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn probing_finds_exactly_what_testing_every_byte_found() {
+        // Built from pieces that nearly match, since random bytes would never
+        // form a candidate and the two would agree about nothing.
+        const PIECES: &[&[u8]] = &[
+            b"2.734.0.917", b"2.734.0.917", b"2.1.2.345", b"2.1.2.34", b"2.700.1.2", b"2.7340.12345.67890",
+            b"2.7340.12345.678901", b"2.7340.12345.6789012", b"2.16.840.1.101.3.4.2.1", b"2..734.0917",
+            b"0.734.0.917", b"\0", b"\0", b"x", b" symbol ", b".", b"7", b"1234567", b"77777777777777777777777",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let mut answered = 0;
+        for _ in 0..60_000 {
+            let mut v = Vec::new();
+            for _ in 0..next(7) {
+                v.extend_from_slice(PIECES[next(PIECES.len())]);
+            }
+            let step = 1 + next(40);
+            let expected = every_byte(&v[..]);
+            answered += usize::from(expected.is_some());
+            assert_eq!(scan(&v[..]), expected, "{:?}", String::from_utf8_lossy(&v));
+            assert_eq!(scan(Trickle(&v, step)), expected, "{step} at a time: {:?}", String::from_utf8_lossy(&v));
+        }
+        assert!(answered > 5_000, "only {answered} inputs held a version, so little was compared");
     }
 
     #[test]
