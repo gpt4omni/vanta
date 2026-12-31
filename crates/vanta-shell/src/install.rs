@@ -426,8 +426,13 @@ fn extract_engine(apk: &Path, into: &Path) -> Result<PathBuf, String> {
         };
 
         let partial = into.join(format!("{LIBRARY}.partial"));
-        let mut out = std::fs::File::create(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| format!("{}: {e}", partial.display()))?;
+        let out = std::fs::File::create(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
+        // `copy` moves 8 KiB at a time unless it is handed a larger buffer to
+        // fill, and the engine is over 110 MB.
+        let mut out = std::io::BufWriter::with_capacity(256 * 1024, out);
+        std::io::copy(&mut entry, &mut out)
+            .and_then(|_| std::io::Write::flush(&mut out))
+            .map_err(|e| format!("{}: {e}", partial.display()))?;
         drop(out);
         std::fs::rename(&partial, into.join(LIBRARY)).map_err(|e| format!("{}: {e}", into.display()))?;
         return Ok(candidate);

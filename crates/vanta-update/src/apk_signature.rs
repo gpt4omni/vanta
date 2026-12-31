@@ -275,6 +275,50 @@ fn chunk_digest(chunk: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// Digest each `(offset, length)` of `file`, in order, on several threads.
+///
+/// The scheme hashes a megabyte at a time precisely so this can be done: the
+/// chunks are independent and only their order in the top-level digest matters.
+/// Positioned reads, so no thread moves another's offset. Any span that cannot
+/// be read fails the whole digest; there is no partial answer to return.
+fn digest_spans(file: &File, spans: &[(u64, usize)]) -> Result<Vec<[u8; 32]>, Refusal> {
+    use std::os::unix::fs::FileExt;
+    use std::sync::Mutex;
+
+    // Handed out a few at a time rather than divided up front: on a CPU with
+    // fast and slow cores an even split finishes when the slowest core does.
+    const BATCH: usize = 4;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let mut digests = vec![[0u8; 32]; spans.len()];
+    let queue = Mutex::new(spans.chunks(BATCH).zip(digests.chunks_mut(BATCH)));
+    let failed: Mutex<Option<Refusal>> = Mutex::new(None);
+    let take = || queue.lock().unwrap_or_else(|p| p.into_inner()).next();
+    let work = || {
+        let mut buf = vec![0u8; CHUNK];
+        while let Some((spans, out)) = take() {
+            for (&(at, n), digest) in spans.iter().zip(out) {
+                if let Err(e) = file.read_exact_at(&mut buf[..n], at) {
+                    failed.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(Refusal::Io(e.to_string()));
+                    return;
+                }
+                *digest = chunk_digest(&buf[..n]);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads.min(spans.len().div_ceil(BATCH)) {
+            // A thread that cannot be started is not a refusal: this one
+            // works through whatever the others do not take.
+            let _ = std::thread::Builder::new().name("vanta-digest".into()).spawn_scoped(scope, work);
+        }
+        work();
+    });
+    if let Some(e) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(e);
+    }
+    Ok(digests)
+}
+
 /// The scheme's chunked content digest over the three covered regions.
 ///
 /// The EOCD's central-directory offset is replaced by the signing block's
@@ -282,23 +326,16 @@ fn chunk_digest(chunk: &[u8]) -> [u8; 32] {
 /// is load-bearing rather than a quirk.
 fn content_digest(file: &mut File, layout: &Layout, len: u64) -> Result<[u8; 32], Refusal> {
     use sha2::{Digest, Sha256};
-    let mut chunks: Vec<[u8; 32]> = Vec::new();
-    let mut buf = vec![0u8; CHUNK];
-
-    let mut region = |file: &mut File, from: u64, to: u64, chunks: &mut Vec<[u8; 32]>| -> Result<(), Refusal> {
+    let mut spans: Vec<(u64, usize)> = Vec::new();
+    for (from, to) in [(0, layout.signing_block.0), (layout.central_directory, layout.eocd)] {
         let mut at = from;
         while at < to {
             let n = std::cmp::min(CHUNK as u64, to - at) as usize;
-            file.seek(SeekFrom::Start(at)).map_err(|e| Refusal::Io(e.to_string()))?;
-            file.read_exact(&mut buf[..n]).map_err(|e| Refusal::Io(e.to_string()))?;
-            chunks.push(chunk_digest(&buf[..n]));
+            spans.push((at, n));
             at += n as u64;
         }
-        Ok(())
-    };
-
-    region(file, 0, layout.signing_block.0, &mut chunks)?;
-    region(file, layout.central_directory, layout.eocd, &mut chunks)?;
+    }
+    let mut chunks = digest_spans(file, &spans)?;
 
     let mut eocd = vec![0u8; (len - layout.eocd) as usize];
     file.seek(SeekFrom::Start(layout.eocd)).map_err(|e| Refusal::Io(e.to_string()))?;

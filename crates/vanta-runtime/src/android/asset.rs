@@ -26,7 +26,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Backing storage for an open `AAsset`.
@@ -1387,7 +1387,14 @@ pub fn extract_to(dir: &Path) -> Result<PathBuf, String> {
 /// process, so a test that went through the public entry point could exercise
 /// exactly one APK per test binary. Generic over the reader so a test can hand
 /// it an archive built in memory.
-fn extract_archive_to<R: Read + Seek>(
+///
+/// **Planned on one thread, written on several.** Inflating and creating the
+/// files is nearly all of the cost and every entry is independent, which is
+/// what [`ApkReader`]'s positioned reads already allow. What is *not*
+/// independent is two entries that name one file, where the later has always
+/// won: the plan is keyed by destination so that stays true, rather than
+/// becoming whichever thread renamed last.
+fn extract_archive_to<R: Read + Seek + Clone + Send>(
     dir: &Path,
     apk: &Path,
     mut zip: zip::ZipArchive<R>,
@@ -1398,10 +1405,10 @@ fn extract_archive_to<R: Read + Seek>(
     println!("  assets: {} is not extracted from {}; extracting", dir.display(), apk.display());
 
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut written = 0usize;
+    let mut plan: BTreeMap<PathBuf, (usize, u64)> = BTreeMap::new();
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
-        let Some(name) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let Some(name) = entry.enclosed_name() else {
             // `enclosed_name` is None for entries that escape the destination
             // (`../`, absolute paths). Skipping them is the whole defence
             // against a zip-slip write outside `dir`.
@@ -1413,18 +1420,58 @@ fn extract_archive_to<R: Read + Seek>(
         if entry.is_dir() {
             continue;
         }
-        let out = dir.join(rel);
         // No `out.exists()` skip any more. That skip was the staleness bug:
         // once the APK has changed, an existing file with the right name is
         // the *wrong* file, and keeping it is the whole failure.
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        write_atomically(&out, &bytes)?;
-        written += 1;
+        plan.insert(dir.join(rel), (i, entry.size()));
     }
+    let parents: BTreeSet<&Path> = plan.keys().filter_map(|out| out.parent()).collect();
+    for parent in parents {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+
+    // Largest first, so the last thread running is not left alone with the
+    // biggest file in the archive.
+    let mut jobs: Vec<(&PathBuf, usize, u64)> = plan.iter().map(|(out, &(i, size))| (out, i, size)).collect();
+    jobs.sort_by_key(|&(_, _, size)| std::cmp::Reverse(size));
+
+    let next = AtomicUsize::new(0);
+    let failed: Mutex<Option<String>> = Mutex::new(None);
+    let work = |mut zip: zip::ZipArchive<R>| {
+        let mut bytes = Vec::new();
+        while let Some(&(out, i, size)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let one = (|| -> Result<(), String> {
+                let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+                bytes.clear();
+                bytes.reserve(size as usize);
+                entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                write_atomically(out, &bytes)
+            })();
+            if let Err(e) = one {
+                // The first failure is the one reported, and it stops the rest
+                // from starting anything new.
+                next.store(jobs.len(), Ordering::Relaxed);
+                failed.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
+                return;
+            }
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(jobs.len());
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            let (zip, work) = (zip.clone(), &work);
+            // A thread that cannot be started is not a failure: this one
+            // works through whatever the others do not take.
+            let _ = std::thread::Builder::new()
+                .name("vanta-extract".into())
+                .spawn_scoped(scope, move || work(zip));
+        }
+        work(zip);
+    });
+    if let Some(e) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(e);
+    }
+    let written = jobs.len();
 
     // Last, and only on success. Everything above can fail and leave a tree
     // that is merely unstamped, which the check at the top of this function
@@ -1442,9 +1489,12 @@ fn extract_archive_to<R: Read + Seek>(
 /// not. The temporary carries the pid so two processes extracting into one
 /// cache cannot truncate each other's half-written file -- profiles are locked
 /// one instance at a time (ADR-012) but the *cache* is machine-wide and shared
-/// between them.
+/// between them. It carries a counter as well, because `with_extension` gives
+/// `a.png` and `a.json` the same name and extraction writes both at once.
 fn write_atomically(out: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = out.with_extension(format!("vanta-{}", std::process::id()));
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let tmp = out.with_extension(format!("vanta-{}-{serial}", std::process::id()));
     std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
     match std::fs::rename(&tmp, out) {
         Ok(()) => Ok(()),
@@ -2160,6 +2210,46 @@ mod overlay_tests {
             .filter(|n| n.contains("vanta-"))
             .collect();
         assert!(leftovers.is_empty(), "left a temporary behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn extraction_across_threads_keeps_siblings_apart_and_the_later_entry_wins() {
+        let dir = scratch("extract-parallel");
+        let apk = fake_apk(&dir, "base.apk", b"apk-v1");
+        // Same stem, different extension: one temporary name between the two
+        // of them would hand one file the other's bytes.
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..200usize {
+            for ext in ["png", "json", "mesh"] {
+                let body = format!("{i}.{ext};").repeat(1 + i * 37 % 4000).into_bytes();
+                files.push((format!("assets/content/{i}.{ext}"), body));
+            }
+        }
+        files.push(("assets/content/twice.txt".into(), b"first".to_vec()));
+        files.push(("assets/content/./twice.txt".into(), b"second".to_vec()));
+        let borrowed: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let out = dir.join("assets");
+        extract_archive_to(&out, &apk, archive_of(&apk_with(&borrowed))).unwrap();
+
+        for (name, body) in files.iter().filter(|(n, _)| !n.contains("twice")) {
+            let got = std::fs::read(out.join(name.strip_prefix("assets/").unwrap())).unwrap();
+            assert!(got == *body, "{name} does not hold its own bytes");
+        }
+        assert_eq!(std::fs::read(out.join("content/twice.txt")).unwrap(), b"second");
+        assert_eq!(std::fs::read_dir(out.join("content")).unwrap().count(), 601);
+    }
+
+    #[test]
+    fn a_failed_extraction_reports_the_error_and_is_not_stamped() {
+        let dir = scratch("extract-fails");
+        let apk = fake_apk(&dir, "base.apk", b"apk-v1");
+        let out = dir.join("assets");
+        // A directory sits where a file has to go, so its rename fails.
+        std::fs::create_dir_all(out.join("b.txt/occupied")).unwrap();
+        let zip = apk_with(&[("assets/a.txt", b"a"), ("assets/b.txt", b"b"), ("assets/c.txt", b"c")]);
+        let e = extract_archive_to(&out, &apk, archive_of(&zip)).unwrap_err();
+        assert!(e.contains("b.txt"), "{e}");
+        assert!(!vanta_update::cache::is_current(&out, &apk));
     }
 
     #[test]
